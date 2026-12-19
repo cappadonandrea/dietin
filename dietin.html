@@ -1,0 +1,1806 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    
+    <!-- PWA / iOS Meta Tags -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="DieTin">
+    <link rel="apple-touch-icon" href="https://placehold.co/180x180/000000/FFFFFF.png?text=DT">
+    
+    <title>DieTin</title>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    
+    <!-- PropTypes & Recharts -->
+    <script src="https://unpkg.com/prop-types/prop-types.min.js"></script>
+    <script src="https://unpkg.com/recharts@2.1.9/umd/Recharts.js"></script>
+
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f2f2f7;
+            -webkit-tap-highlight-color: transparent;
+            padding-top: env(safe-area-inset-top);
+            padding-left: env(safe-area-inset-left);
+            padding-right: env(safe-area-inset-right);
+            margin: 0;
+            overflow-x: hidden;
+        }
+
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+        /* Custom iOS Checkbox */
+        .ios-checkbox {
+            appearance: none;
+            width: 24px;
+            height: 24px;
+            border: 2px solid #c7c7cc;
+            border-radius: 50%;
+            outline: none;
+            cursor: pointer;
+            position: relative;
+            transition: all 0.2s ease;
+            flex-shrink: 0;
+            background-color: white;
+        }
+        .ios-checkbox:checked {
+            background-color: #34c759;
+            border-color: #34c759;
+        }
+        .ios-checkbox:checked::after {
+            content: '';
+            position: absolute;
+            width: 6px;
+            height: 12px;
+            border: solid white;
+            border-width: 0 2px 2px 0;
+            transform: rotate(45deg);
+            top: 2px;
+            left: 7px;
+        }
+
+        input[type="number"], input[type="text"], select {
+            font-size: 16px; /* Prevent iOS zoom */
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fadeIn {
+            animation: fadeIn 0.3s ease-out forwards;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <!-- ===== CLOUD SYNC (Firebase) ===== -->
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script>
+    (() => {
+        // 1) INCOLLA QUI LA CONFIGURAZIONE DEL TUO PROGETTO FIREBASE
+        const FIREBASE_CONFIG = {
+            apiKey: "AIzaSyBpAVN57yVnZwHlyiWrvvDh7C1rJ5Mzqbs",
+            authDomain: "dietin-ac14.firebaseapp.com",
+            projectId: "dietin-ac14",
+            appId: "1:726308117398:web:6d562b6c2b3d80ff65dbb7"
+        };
+
+        const KEYS = ['nutri_food_db','nutri_recipes','nutri_plan','nutri_daily_logs','nutri_extra_v2',
+                      'nutri_weight','nutri_goals','nutri_purchases_v2','nutri_hidden_groceries'];
+        const META_KEY = 'nutri_sync_meta'; // { chiave: { t: timestamp versione, d: da_inviare } }
+
+        const origSet = Storage.prototype.setItem;
+        const origGet = Storage.prototype.getItem;
+        const loadMeta = () => { try { return JSON.parse(origGet.call(localStorage, META_KEY)) || {}; } catch (e) { return {}; } };
+        const saveMeta = (m) => origSet.call(localStorage, META_KEY, JSON.stringify(m));
+        const isEmpty = (v) => v === null || v === '[]' || v === '{}';
+
+        let user = null, db = null, busy = false, timer = null, pill = null;
+
+        // Intercetta i salvataggi dell'app: segna come "da inviare" solo le modifiche reali
+        // (old !== null evita di marcare le scritture di inizializzazione di React).
+        Storage.prototype.setItem = function (key, val) {
+            if (this === localStorage && KEYS.includes(key)) {
+                const old = origGet.call(this, key);
+                origSet.call(this, key, val);
+                if (old !== null && old !== String(val)) {
+                    const m = loadMeta();
+                    m[key] = { t: Date.now(), d: true };
+                    saveMeta(m);
+                    schedulePush();
+                }
+                return;
+            }
+            return origSet.call(this, key, val);
+        };
+
+        const configured = !FIREBASE_CONFIG.apiKey.startsWith('INCOLLA');
+
+        function setStatus(s) {
+            if (!pill) return;
+            const map = {
+                out:  ['☁ Accedi', '#fff', '#000'],
+                sync: ['☁ Sync…', '#fff', '#6b7280'],
+                ok:   ['☁ ✓', '#fff', '#16a34a'],
+                err:  ['☁ Errore', '#fff', '#dc2626']
+            };
+            const [txt, fg, bg] = map[s];
+            pill.textContent = txt; pill.style.color = bg === '#fff' ? '#000' : fg; pill.style.background = bg;
+            pill.style.color = (s === 'out') ? '#fff' : '#fff';
+        }
+
+        function schedulePush() {
+            if (!user) return;
+            clearTimeout(timer);
+            timer = setTimeout(push, 2500);
+        }
+
+        async function push() {
+            if (!user || !db) return;
+            const meta = loadMeta();
+            const dirty = KEYS.filter(k => meta[k] && meta[k].d);
+            if (!dirty.length) return;
+            try {
+                setStatus('sync');
+                const col = db.collection('users').doc(user.uid).collection('data');
+                const batch = db.batch();
+                dirty.forEach(k => batch.set(col.doc(k), { v: origGet.call(localStorage, k), t: meta[k].t }));
+                await batch.commit();
+                const fresh = loadMeta();
+                dirty.forEach(k => { if (fresh[k] && fresh[k].t === meta[k].t) fresh[k].d = false; });
+                saveMeta(fresh);
+                setStatus('ok');
+            } catch (e) { console.error('Push fallito', e); setStatus('err'); }
+        }
+
+        // Sincronizzazione completa: confronta ogni chiave locale con quella cloud (vince la più recente)
+        async function sync() {
+            if (!user || !db || busy) return;
+            busy = true; setStatus('sync');
+            try {
+                const col = db.collection('users').doc(user.uid).collection('data');
+                const snap = await col.get();
+                const cloud = {};
+                snap.forEach(d => { cloud[d.id] = d.data(); });
+                const meta = loadMeta();
+                const toPush = [];
+                let applied = false;
+
+                for (const k of KEYS) {
+                    const c = cloud[k], lv = origGet.call(localStorage, k), m = meta[k];
+                    if (!c) {
+                        if (!isEmpty(lv)) { meta[k] = { t: m ? m.t : Date.now(), d: true }; toPush.push(k); }
+                    } else if (m && m.d && m.t > c.t) {
+                        toPush.push(k);
+                    } else if (!m || m.t < c.t) {
+                        if (c.v !== lv) { origSet.call(localStorage, k, c.v); applied = true; }
+                        meta[k] = { t: c.t, d: false };
+                    }
+                }
+                saveMeta(meta);
+
+                if (toPush.length) {
+                    const batch = db.batch();
+                    toPush.forEach(k => batch.set(col.doc(k), { v: origGet.call(localStorage, k), t: meta[k].t }));
+                    await batch.commit();
+                    toPush.forEach(k => { meta[k].d = false; });
+                    saveMeta(meta);
+                }
+                setStatus('ok');
+                if (applied) location.reload(); // l'app legge localStorage solo all'avvio
+            } catch (e) { console.error('Sync fallita', e); setStatus('err'); }
+            finally { busy = false; }
+        }
+
+        function init() {
+            if (!configured || !window.firebase) return;
+            firebase.initializeApp(FIREBASE_CONFIG);
+            db = firebase.firestore();
+            const auth = firebase.auth();
+
+            pill = document.createElement('button');
+            pill.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top,0px) + 8px);right:8px;z-index:60;' +
+                'font:700 11px system-ui,sans-serif;padding:6px 10px;border-radius:999px;border:0;color:#fff;background:#000;opacity:.9';
+            document.body.appendChild(pill);
+            setStatus('out');
+
+            pill.onclick = () => {
+                if (user) { if (confirm('Disconnettere la sincronizzazione cloud?')) auth.signOut(); }
+                else auth.signInWithPopup(new firebase.auth.GoogleAuthProvider())
+                         .catch(e => alert('Login non riuscito: ' + e.message));
+            };
+            auth.onAuthStateChanged(u => { user = u; if (u) sync(); else setStatus('out'); });
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') sync(); else push();
+            });
+        }
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+    })();
+    </script>
+    <!-- ===== FINE CLOUD SYNC ===== -->
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+        const RechartsLib = window.Recharts || {};
+        const { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer } = RechartsLib;
+
+        const originalConsoleError = console.error;
+        console.error = (...args) => {
+            if (typeof args[0] === 'string' && args[0].includes('defaultProps will be removed from function components')) {
+                return;
+            }
+            originalConsoleError(...args);
+        };
+
+        const INITIAL_FOOD_DB = [];
+        const INITIAL_PLAN = {
+            'Lunedì': [], 'Martedì': [], 'Mercoledì': [], 'Giovedì': [], 'Venerdì': [], 'Sabato': [], 'Domenica': []
+        };
+        const INITIAL_RECIPES = [];
+
+        const DAYS = ['Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'];
+
+        const IconPlan = ({active}) => <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke={active ? "#000" : "#999"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>;
+        const IconCart = ({active}) => <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke={active ? "#000" : "#999"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="21" r="1"></circle><circle cx="20" cy="21" r="1"></circle><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"></path></svg>;
+        const IconChart = ({active}) => <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke={active ? "#000" : "#999"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M212 212H24V24" stroke="none"></path><path d="M3 3v18h18"></path><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"></path></svg>;
+        const IconBody = ({active}) => <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke={active ? "#000" : "#999"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path><line x1="7" y1="7" x2="7.01" y2="7"></line></svg>;
+        const IconDatabase = ({active}) => <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke={active ? "#000" : "#999"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>;
+        const IconSettings = () => <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06-.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>;
+
+        const App = () => {
+            const todayStr = new Date().toISOString().split('T')[0];
+
+            const [activeTab, setActiveTab] = useState('piano');
+            const [selectedDate, setSelectedDate] = useState(todayStr);
+            
+            const [foodDb, setFoodDb] = useState(() => JSON.parse(localStorage.getItem('nutri_food_db')) || INITIAL_FOOD_DB);
+            const [recipesDb, setRecipesDb] = useState(() => JSON.parse(localStorage.getItem('nutri_recipes')) || INITIAL_RECIPES);
+            const [basePlan, setBasePlan] = useState(() => JSON.parse(localStorage.getItem('nutri_plan')) || INITIAL_PLAN);
+            const [dailyLogs, setDailyLogs] = useState(() => JSON.parse(localStorage.getItem('nutri_daily_logs')) || {});
+            const [extraItems, setExtraItems] = useState(() => JSON.parse(localStorage.getItem('nutri_extra_v2')) || []);
+            const [weightLogs, setWeightLogs] = useState(() => JSON.parse(localStorage.getItem('nutri_weight')) || []);
+            const [goals, setGoals] = useState(() => JSON.parse(localStorage.getItem('nutri_goals')) || { kcal: 2800, p: 160, c: 350, f: 75, targetWeight: 80 });
+            const [purchases, setPurchases] = useState(() => JSON.parse(localStorage.getItem('nutri_purchases_v2')) || {});
+
+            const [isEditingPlan, setIsEditingPlan] = useState(false);
+            const [addingToMeal, setAddingToMeal] = useState(null);
+            const [duplicatingMeal, setDuplicatingMeal] = useState(null);
+            const [selectedDaysToDuplicate, setSelectedDaysToDuplicate] = useState([]);
+            
+            const [ingredientSearch, setIngredientSearch] = useState('');
+            const [selectedFoodId, setSelectedFoodId] = useState('');
+            const [newIngAmount, setNewIngAmount] = useState('');
+            const [addingType, setAddingType] = useState('food');
+            const [selectedRecipeId, setSelectedRecipeId] = useState('');
+            const [expandedRecipes, setExpandedRecipes] = useState([]);
+
+            const [spesaStartDate, setSpesaStartDate] = useState(todayStr);
+            const [spesaEndDate, setSpesaEndDate] = useState(todayStr);
+            const [isConfiguring, setIsConfiguring] = useState(false);
+            const [activePartial, setActivePartial] = useState(null);
+            const [newExtra, setNewExtra] = useState('');
+            const [newExtraQty, setNewExtraQty] = useState('');
+            const [newExtraUnit, setNewExtraUnit] = useState('');
+            const [showExtraModal, setShowExtraModal] = useState(false);
+            
+            const [isEditingExtra, setIsEditingExtra] = useState(false);
+            const [selectedExtras, setSelectedExtras] = useState([]);
+            const [isEditingGroceries, setIsEditingGroceries] = useState(false);
+            const [selectedGroceries, setSelectedGroceries] = useState([]);
+            const [hiddenGroceries, setHiddenGroceries] = useState(() => JSON.parse(localStorage.getItem('nutri_hidden_groceries')) || []);
+
+            const [showSettings, setShowSettings] = useState(false);
+            const [tempGoals, setTempGoals] = useState(goals);
+
+            const [weight, setWeight] = useState('');
+            const [date, setDate] = useState(todayStr);
+            const [editingWeightDate, setEditingWeightDate] = useState(null);
+            const [isEditingFisico, setIsEditingFisico] = useState(false);
+            const [tempTargetWeight, setTempTargetWeight] = useState(goals.targetWeight || 80);
+            const [selectedWeights, setSelectedWeights] = useState([]);
+
+            const [newFood, setNewFood] = useState({ name: '', unit: 'g', kcal: '', p: '', c: '', f: '' });
+            const [editingFoodId, setEditingFoodId] = useState(null);
+            const [isEditingDb, setIsEditingDb] = useState(false);
+            const [selectedFoods, setSelectedFoods] = useState([]);
+            const [dbTab, setDbTab] = useState('alimenti'); // alimenti | ricette | backup
+            const [editingRecipe, setEditingRecipe] = useState(null);
+
+            const [touchStart, setTouchStart] = useState(null);
+            const [touchEnd, setTouchEnd] = useState(null);
+            const [uiModal, setUiModal] = useState(null);
+            const [modalInput, setModalInput] = useState('');
+
+            useEffect(() => { localStorage.setItem('nutri_food_db', JSON.stringify(foodDb)); }, [foodDb]);
+            useEffect(() => { localStorage.setItem('nutri_recipes', JSON.stringify(recipesDb)); }, [recipesDb]);
+            useEffect(() => { localStorage.setItem('nutri_plan', JSON.stringify(basePlan)); }, [basePlan]);
+            useEffect(() => { localStorage.setItem('nutri_daily_logs', JSON.stringify(dailyLogs)); }, [dailyLogs]);
+            useEffect(() => { localStorage.setItem('nutri_purchases_v2', JSON.stringify(purchases)); }, [purchases]);
+            useEffect(() => { localStorage.setItem('nutri_extra_v2', JSON.stringify(extraItems)); }, [extraItems]);
+            useEffect(() => { localStorage.setItem('nutri_weight', JSON.stringify(weightLogs)); }, [weightLogs]);
+            useEffect(() => { localStorage.setItem('nutri_goals', JSON.stringify(goals)); }, [goals]);
+            useEffect(() => { localStorage.setItem('nutri_hidden_groceries', JSON.stringify(hiddenGroceries)); }, [hiddenGroceries]);
+
+            const getWeekday = (dateStr) => {
+                const d = new Date(dateStr);
+                const days = ['Domenica', 'Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato'];
+                return days[d.getDay()];
+            };
+
+            const getCurrentDayPlan = (dateStr) => {
+                if (dailyLogs[dateStr]) return dailyLogs[dateStr];
+                const weekday = getWeekday(dateStr);
+                const template = basePlan[weekday] || [];
+                return template.map(m => ({
+                    ...m,
+                    ingredients: m.ingredients.map(i => ({...i, eaten: false}))
+                }));
+            };
+
+            const updateCurrentDayPlan = (newPlanArray) => {
+                setDailyLogs(prev => ({ ...prev, [selectedDate]: newPlanArray }));
+            };
+
+            const filteredFoods = useMemo(() => {
+                const query = ingredientSearch.toLowerCase();
+                let sorted = [...foodDb].sort((a, b) => a.name.localeCompare(b.name));
+                if (!query) return sorted;
+                return sorted.filter(f => f.name.toLowerCase().includes(query));
+            }, [foodDb, ingredientSearch]);
+
+            useEffect(() => {
+                if (filteredFoods.length > 0) {
+                    if (!selectedFoodId || !filteredFoods.some(f => f.id === selectedFoodId)) {
+                        setSelectedFoodId(filteredFoods[0].id);
+                    }
+                } else {
+                    setSelectedFoodId('');
+                }
+            }, [filteredFoods, selectedFoodId]);
+
+            const groceryList = useMemo(() => {
+                const list = {};
+                let current = new Date(spesaStartDate);
+                const end = new Date(spesaEndDate);
+                if(isNaN(current) || isNaN(end) || current > end) return [];
+
+                while (current <= end) {
+                    const dStr = current.toISOString().split('T')[0];
+                    const dayPlan = getCurrentDayPlan(dStr);
+                    dayPlan.forEach(meal => {
+                        meal.ingredients.forEach(ing => {
+                            if (ing.isRecipe && ing.subIngredients) {
+                                ing.subIngredients.forEach(sub => {
+                                    const key = `${sub.name}_${sub.unit}`;
+                                    if (!list[key]) list[key] = { name: sub.name, target: 0, unit: sub.unit, key };
+                                    list[key].target += Number(sub.amount);
+                                });
+                            } else {
+                                const key = `${ing.name}_${ing.unit}`;
+                                if (!list[key]) list[key] = { name: ing.name, target: 0, unit: ing.unit, key };
+                                list[key].target += Number(ing.amount);
+                            }
+                        });
+                    });
+                    current.setDate(current.getDate() + 1);
+                }
+                return Object.values(list).filter(item => !hiddenGroceries.includes(item.key)).sort((a,b) => a.name.localeCompare(b.name));
+            }, [dailyLogs, basePlan, spesaStartDate, spesaEndDate, hiddenGroceries]);
+
+            const stats = useMemo(() => {
+                let planned = { kcal: 0, p: 0, c: 0, f: 0 };
+                let eaten = { kcal: 0, p: 0, c: 0, f: 0 };
+                const dayPlan = getCurrentDayPlan(selectedDate);
+
+                dayPlan.forEach(meal => {
+                    meal.ingredients.forEach(ing => {
+                        planned.kcal += Number(ing.kcal);
+                        planned.p += Number(ing.p);
+                        planned.c += Number(ing.c);
+                        planned.f += Number(ing.f);
+                        if (ing.eaten) {
+                            eaten.kcal += Number(ing.kcal);
+                            eaten.p += Number(ing.p);
+                            eaten.c += Number(ing.c);
+                            eaten.f += Number(ing.f);
+                        }
+                    });
+                });
+                return { planned, eaten };
+            }, [dailyLogs, basePlan, selectedDate]);
+
+            const onTouchStart = (e) => { setTouchEnd(null); setTouchStart(e.targetTouches[0].clientX); };
+            const onTouchMove = (e) => { setTouchEnd(e.targetTouches[0].clientX); };
+            const onTouchEndHandler = () => {
+                if (!touchStart || !touchEnd || activeTab !== 'piano') return;
+                const distance = touchStart - touchEnd;
+                const minSwipeDistance = 60;
+                const current = new Date(selectedDate);
+                if (distance > minSwipeDistance) { current.setDate(current.getDate() + 1); setSelectedDate(current.toISOString().split('T')[0]); }
+                if (distance < -minSwipeDistance) { current.setDate(current.getDate() - 1); setSelectedDate(current.toISOString().split('T')[0]); }
+            };
+
+            const renderPianoView = () => {
+                const dayPlan = getCurrentDayPlan(selectedDate);
+
+                const addMeal = () => {
+                    setModalInput('');
+                    setUiModal({
+                        message: "Nome del nuovo pasto? (es. Colazione, Pranzo)",
+                        isPrompt: true,
+                        onConfirm: (val) => {
+                            if (!val) return;
+                            const newMeal = { id: Date.now().toString(), name: val, ingredients: [] };
+                            updateCurrentDayPlan([...dayPlan, newMeal]);
+                        }
+                    });
+                };
+
+                const confirmDuplicateMeal = () => {
+                    if (!duplicatingMeal || selectedDaysToDuplicate.length === 0) return setUiModal({ message: "Seleziona almeno un giorno." });
+                    
+                    const newBasePlan = { ...basePlan };
+                    const newDailyLogs = { ...dailyLogs };
+
+                    selectedDaysToDuplicate.forEach(day => {
+                        const newIngredients = duplicatingMeal.ingredients.map(i => {
+                            if (i.isRecipe) {
+                                return {...i, id: Date.now() + Math.random().toString(), eaten: false, subIngredients: i.subIngredients.map(sub => ({...sub, id: Date.now() + Math.random().toString()}))};
+                            }
+                            return {...i, id: Date.now() + Math.random().toString(), eaten: false};
+                        });
+                        const clonedMeal = { ...duplicatingMeal, id: Date.now() + Math.random().toString(), ingredients: newIngredients };
+                        
+                        newBasePlan[day] = [...(newBasePlan[day] || []), clonedMeal];
+                        
+                        Object.keys(newDailyLogs).forEach(dStr => {
+                            if (getWeekday(dStr) === day) {
+                                delete newDailyLogs[dStr];
+                            }
+                        });
+                    });
+
+                    setBasePlan(newBasePlan);
+                    setDailyLogs(newDailyLogs);
+                    setDuplicatingMeal(null);
+                    setSelectedDaysToDuplicate([]);
+                    setUiModal({ message: "Pasto duplicato con successo su tutti i giorni selezionati!" });
+                };
+
+                const deleteMeal = (mealId) => {
+                    setUiModal({
+                        message: "Vuoi eliminare questo pasto?",
+                        onConfirm: () => updateCurrentDayPlan(dayPlan.filter(m => m.id !== mealId))
+                    });
+                }
+
+                const saveAsTemplate = () => {
+                    setUiModal({
+                        message: `Vuoi salvare i pasti di oggi come predefiniti per tutti i futuri ${getWeekday(selectedDate)}?`,
+                        onConfirm: () => {
+                            const cleanPlan = dayPlan.map(m => ({
+                                ...m,
+                                ingredients: m.ingredients.map(i => ({...i, eaten: false}))
+                            }));
+                            setBasePlan(prev => ({ ...prev, [getWeekday(selectedDate)]: cleanPlan }));
+                            setUiModal({ message: "Template aggiornato!" });
+                        }
+                    });
+                };
+
+                const addIngredient = (mealId) => {
+                    if (addingType === 'recipe') {
+                        if (!selectedRecipeId) return setUiModal({ message: "Seleziona una ricetta." });
+                        const recipe = recipesDb.find(r => r.id === selectedRecipeId);
+                        if (recipe) {
+                            const recipeIng = {
+                                id: Date.now().toString() + Math.random().toString(),
+                                isRecipe: true,
+                                recipeId: recipe.id,
+                                name: recipe.name,
+                                eaten: false,
+                                kcal: recipe.ingredients.reduce((a, b) => a + Number(b.kcal), 0).toFixed(1),
+                                p: recipe.ingredients.reduce((a, b) => a + Number(b.p), 0).toFixed(1),
+                                c: recipe.ingredients.reduce((a, b) => a + Number(b.c), 0).toFixed(1),
+                                f: recipe.ingredients.reduce((a, b) => a + Number(b.f), 0).toFixed(1),
+                                subIngredients: recipe.ingredients.map(ing => ({
+                                    ...ing,
+                                    id: Date.now().toString() + Math.random().toString()
+                                }))
+                            };
+                            updateCurrentDayPlan(dayPlan.map(m => m.id === mealId ? { ...m, ingredients: [...m.ingredients, recipeIng] } : m));
+                        }
+                        setAddingToMeal(null);
+                        setSelectedRecipeId('');
+                        return;
+                    }
+
+                    if(!newIngAmount || isNaN(newIngAmount) || Number(newIngAmount) <= 0) return setUiModal({ message: "Inserisci una quantità valida." });
+                    let foodIdToUse = selectedFoodId || filteredFoods[0]?.id;
+                    if(!foodIdToUse) return setUiModal({ message: "Seleziona un alimento." });
+                    
+                    const food = foodDb.find(f => f.id === foodIdToUse);
+                    if(!food) return setUiModal({ message: "Alimento non trovato." });
+                    
+                    const amount = Number(newIngAmount);
+                    const ing = {
+                        id: Date.now().toString(),
+                        foodId: food.id,
+                        name: food.name,
+                        unit: food.unit,
+                        amount: amount,
+                        kcal: (food.kcal * amount / 100).toFixed(1),
+                        p: (food.p * amount / 100).toFixed(1),
+                        c: (food.c * amount / 100).toFixed(1),
+                        f: (food.f * amount / 100).toFixed(1),
+                        eaten: false
+                    };
+
+                    updateCurrentDayPlan(dayPlan.map(m => m.id === mealId ? { ...m, ingredients: [...m.ingredients, ing] } : m));
+                    setAddingToMeal(null);
+                    setNewIngAmount('');
+                    setIngredientSearch('');
+                };
+
+                const updateIngAmount = (mealId, ingId, newAmount) => {
+                    if (newAmount === '') newAmount = '0';
+                    const amount = Number(newAmount);
+                    const newDayPlan = dayPlan.map(m => {
+                        if (m.id !== mealId) return m;
+                        return {
+                            ...m,
+                            ingredients: m.ingredients.map(ing => {
+                                if (ing.id !== ingId) return ing;
+                                if (ing.isRecipe) return ing;
+                                const food = foodDb.find(f => f.id === ing.foodId);
+                                if(!food) return { ...ing, amount }; 
+                                return {
+                                    ...ing,
+                                    amount: amount,
+                                    kcal: (food.kcal * amount / 100).toFixed(1),
+                                    p: (food.p * amount / 100).toFixed(1),
+                                    c: (food.c * amount / 100).toFixed(1),
+                                    f: (food.f * amount / 100).toFixed(1),
+                                };
+                            })
+                        };
+                    });
+                    updateCurrentDayPlan(newDayPlan);
+                };
+
+                const toggleIngredient = (mealId, ingId) => {
+                    if(isEditingPlan) return;
+                    updateCurrentDayPlan(dayPlan.map(m => m.id !== mealId ? m : { ...m, ingredients: m.ingredients.map(i => i.id === ingId ? { ...i, eaten: !i.eaten } : i) }));
+                };
+
+                const deleteIngredient = (mealId, ingId) => {
+                    updateCurrentDayPlan(dayPlan.map(m => m.id !== mealId ? m : { ...m, ingredients: m.ingredients.filter(i => i.id !== ingId) }));
+                };
+
+                return (
+                    <div className="pb-28 p-4">
+                        <div className="flex justify-between items-center mt-4 mb-4">
+                            <div className="flex items-center gap-3">
+                                <h1 className="text-3xl font-bold text-gray-900">Piano</h1>
+                                <button onClick={() => setIsEditingPlan(!isEditingPlan)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${isEditingPlan ? 'bg-black text-white border-black' : 'bg-gray-100 text-black border-gray-200'}`}>
+                                    <IconSettings /> <span>{isEditingPlan ? 'Chiudi' : 'Gestisci Pasti'}</span>
+                                </button>
+                            </div>
+                            <button onClick={() => { setActiveTab('database'); setDbTab('backup'); }} className="bg-blue-50 text-blue-600 border border-blue-200 px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1 active:scale-95">
+                                <span>💾 Backup</span>
+                            </button>
+                        </div>
+                        
+                        <div className="flex justify-between items-center w-full bg-white rounded-[24px] p-3 shadow-sm border border-gray-100 mb-6">
+                            <button onClick={() => {const d=new Date(selectedDate); d.setDate(d.getDate()-1); setSelectedDate(d.toISOString().split('T')[0])}} className="w-10 h-10 rounded-full bg-gray-100 font-bold flex items-center justify-center text-lg active:scale-95">&lt;</button>
+                            <div className="flex flex-col items-center relative">
+                                 <input type="date" value={selectedDate} onChange={e => setSelectedDate(e.target.value)} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10" />
+                                 <div className="font-bold text-lg text-center flex items-center gap-1.5">
+                                    {selectedDate.split('-').reverse().join('/')}
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                                 </div>
+                                 <span className="text-xs text-gray-500 font-semibold">{getWeekday(selectedDate)}</span>
+                            </div>
+                            <button onClick={() => {const d=new Date(selectedDate); d.setDate(d.getDate()+1); setSelectedDate(d.toISOString().split('T')[0])}} className="w-10 h-10 rounded-full bg-gray-100 font-bold flex items-center justify-center text-lg active:scale-95">&gt;</button>
+                        </div>
+
+                        {duplicatingMeal && (
+                            <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+                                <div className="bg-white rounded-3xl p-6 w-full max-w-sm max-h-[90vh] overflow-y-auto shadow-2xl">
+                                    <h3 className="font-bold text-lg mb-2">Duplica "{duplicatingMeal.name}"</h3>
+                                    <p className="text-sm text-gray-500 mb-4">Scegli i giorni del template base in cui copiare questo pasto.</p>
+                                    <div className="flex flex-wrap gap-2 mb-6">
+                                        <button 
+                                            onClick={() => setSelectedDaysToDuplicate(selectedDaysToDuplicate.length === 7 ? [] : [...DAYS])}
+                                            className="px-3 py-1.5 rounded-full text-xs font-bold border border-gray-300 bg-gray-100 mb-2 w-full text-left"
+                                        >
+                                            {selectedDaysToDuplicate.length === 7 ? 'Deseleziona Tutti' : 'Seleziona Tutti'}
+                                        </button>
+                                        {DAYS.map(day => (
+                                            <button 
+                                                key={day} 
+                                                onClick={() => setSelectedDaysToDuplicate(prev => prev.includes(day) ? prev.filter(d => d !== day) : [...prev, day])}
+                                                className={`px-3 py-1.5 rounded-lg text-sm border font-medium ${selectedDaysToDuplicate.includes(day) ? 'bg-black text-white border-black' : 'bg-white border-gray-300 text-gray-700'}`}
+                                            >
+                                                {day.substring(0,3)}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <div className="flex gap-2">
+                                        <button onClick={() => setDuplicatingMeal(null)} className="flex-1 py-3 rounded-xl bg-gray-100 font-bold text-gray-700">Annulla</button>
+                                        <button onClick={confirmDuplicateMeal} className="flex-1 py-3 rounded-xl bg-black text-white font-bold">Duplica</button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="space-y-4">
+                            {isEditingPlan && (
+                                <button onClick={saveAsTemplate} className="w-full bg-blue-50 text-blue-600 font-bold py-2.5 rounded-xl text-sm active:scale-95 border border-blue-200">
+                                    Salva come Template per {getWeekday(selectedDate)}
+                                </button>
+                            )}
+
+                            {dayPlan.length === 0 && (
+                                <div className="text-center p-8 bg-white rounded-[24px] border border-gray-100 shadow-sm">
+                                    <p className="text-gray-500 font-medium mb-4">Nessun pasto pianificato.</p>
+                                    {isEditingPlan ? (
+                                        <button onClick={addMeal} className="bg-black text-white px-6 py-2.5 rounded-full font-bold">Inizia ad aggiungere</button>
+                                    ) : (
+                                        <p className="text-sm text-gray-400">Premi "Gestisci Pasti" in alto a sinistra per iniziare.</p>
+                                    )}
+                                </div>
+                            )}
+
+                            {dayPlan.map(meal => (
+                                <div key={meal.id} className={`bg-white rounded-[24px] p-5 shadow-sm border transition-all ${isEditingPlan ? 'border-gray-300' : 'border-gray-100'}`}>
+                                    <div className="flex justify-between items-center mb-4 pb-2 border-b border-gray-100">
+                                        <h2 className="text-xl font-bold text-gray-800">{meal.name}</h2>
+                                        {isEditingPlan && (
+                                            <div className="flex gap-2">
+                                                <button onClick={() => { setDuplicatingMeal(meal); setSelectedDaysToDuplicate([getWeekday(selectedDate)]); }} className="text-xs font-semibold bg-blue-50 text-blue-600 px-3 py-1.5 rounded-full">Duplica</button>
+                                                <button onClick={() => deleteMeal(meal.id)} className="text-xs font-semibold bg-red-50 text-red-600 px-3 py-1.5 rounded-full">Elimina</button>
+                                            </div>
+                                        )}
+                                    </div>
+                                    
+                                    <div className="space-y-4 mb-4">
+                                        {meal.ingredients.map(ing => {
+                                            const isRecipeExpanded = expandedRecipes.includes(ing.id);
+                                            const toggleExpand = () => setExpandedRecipes(prev => prev.includes(ing.id) ? prev.filter(id => id !== ing.id) : [...prev, ing.id]);
+                                            
+                                            return (
+                                                <div key={ing.id} className="group">
+                                                    <div className="flex items-start justify-between">
+                                                        <div className="flex items-start gap-3 w-full">
+                                                            {!isEditingPlan && (
+                                                                <div className="mt-0.5">
+                                                                    <input type="checkbox" className="ios-checkbox" checked={ing.eaten} onChange={() => toggleIngredient(meal.id, ing.id)} />
+                                                                </div>
+                                                            )}
+                                                            <div className={`flex-1 ${(!isEditingPlan && ing.eaten) ? 'opacity-40 line-through' : ''}`}>
+                                                                <div className="font-semibold text-gray-800 flex items-center gap-1.5">
+                                                                    {ing.name}
+                                                                    {ing.isRecipe && <span className="text-[9px] bg-blue-100 text-blue-600 px-1.5 py-0.5 rounded font-bold uppercase tracking-wider">Ricetta</span>}
+                                                                </div>
+                                                                
+                                                                <div className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
+                                                                    {!ing.isRecipe && (
+                                                                        <div className="text-gray-500 mr-1">
+                                                                            {isEditingPlan ? (
+                                                                                <input type="number" value={ing.amount} onChange={(e) => updateIngAmount(meal.id, ing.id, e.target.value)} className="w-14 border border-gray-300 rounded px-1 text-center py-0.5 outline-none" />
+                                                                            ) : (
+                                                                                <span className="font-medium bg-gray-100 px-1.5 py-0.5 rounded">{ing.amount}{ing.unit}</span>
+                                                                            )}
+                                                                        </div>
+                                                                    )}
+                                                                    <div className="flex items-center gap-2 text-gray-600">
+                                                                        <span><strong className="font-bold text-gray-800">kcal:</strong> <span className="font-normal">{ing.kcal}</span></span>
+                                                                        <span><strong className="font-bold text-gray-800">C:</strong> <span className="font-normal">{ing.c}</span></span>
+                                                                        <span><strong className="font-bold text-gray-800">P:</strong> <span className="font-normal">{ing.p}</span></span>
+                                                                        <span><strong className="font-bold text-gray-800">G:</strong> <span className="font-normal">{ing.f}</span></span>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                        
+                                                        <div className="flex items-center gap-2 mt-0.5 shrink-0 ml-2">
+                                                            {ing.isRecipe && (
+                                                                <button onClick={toggleExpand} className="p-1 text-gray-400 hover:text-black transition-colors">
+                                                                    <svg className={`w-5 h-5 transition-transform ${isRecipeExpanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"></path></svg>
+                                                                </button>
+                                                            )}
+                                                            {isEditingPlan && (
+                                                                <button onClick={() => deleteIngredient(meal.id, ing.id)} className="text-red-500 bg-red-50 rounded-full w-7 h-7 flex items-center justify-center font-bold shrink-0">×</button>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                    
+                                                    {ing.isRecipe && isRecipeExpanded && (
+                                                        <div className="ml-8 mt-3 mb-2 pl-3 border-l-2 border-gray-200 space-y-2">
+                                                            {ing.subIngredients.map(sub => (
+                                                                <div key={sub.id} className="flex justify-between items-center text-xs">
+                                                                    <span className="text-gray-600 font-medium">{sub.name}</span>
+                                                                    <span className="text-gray-400 font-medium">{sub.amount}{sub.unit} • {sub.kcal} kcal</span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+
+                                    {isEditingPlan && (
+                                        addingToMeal === meal.id ? (
+                                            <div className="bg-gray-50 rounded-xl p-3 flex flex-col gap-3 mt-2">
+                                                <div className="flex gap-2 mb-2">
+                                                    <button onClick={() => setAddingType('food')} className={`flex-1 text-xs font-bold py-1.5 rounded-lg ${addingType === 'food' ? 'bg-black text-white' : 'bg-gray-200 text-gray-500'}`}>Ingrediente Singolo</button>
+                                                    <button onClick={() => setAddingType('recipe')} className={`flex-1 text-xs font-bold py-1.5 rounded-lg ${addingType === 'recipe' ? 'bg-black text-white' : 'bg-gray-200 text-gray-500'}`}>Da Ricetta</button>
+                                                </div>
+                                                
+                                                {addingType === 'food' ? (
+                                                    <>
+                                                        <input 
+                                                            type="text" 
+                                                            placeholder="Cerca alimento..." 
+                                                            value={ingredientSearch}
+                                                            onChange={e => setIngredientSearch(e.target.value)}
+                                                            className="bg-white border border-gray-200 rounded-lg p-2 text-sm outline-none w-full"
+                                                        />
+                                                        <select value={selectedFoodId} onChange={e => setSelectedFoodId(e.target.value)} className="bg-white border border-gray-200 rounded-lg p-2 text-sm outline-none focus:border-black w-full">
+                                                            {filteredFoods.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+                                                            {filteredFoods.length === 0 ? <option disabled value="">Nessun risultato</option> : null}
+                                                        </select>
+                                                        <div className="flex gap-2">
+                                                            <input type="number" placeholder="Q.tà" value={newIngAmount} onChange={e => setNewIngAmount(e.target.value)} className="flex-1 border border-gray-200 rounded-lg p-2 text-sm outline-none focus:border-black min-w-[80px]" />
+                                                            <button onClick={() => addIngredient(meal.id)} className="bg-black text-white px-4 py-2 rounded-lg text-sm font-semibold active:scale-95 flex-shrink-0">Salva</button>
+                                                            <button onClick={() => setAddingToMeal(null)} className="bg-gray-200 text-gray-700 px-3 py-2 rounded-lg text-sm font-semibold flex-shrink-0">Annulla</button>
+                                                        </div>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <select value={selectedRecipeId} onChange={e => setSelectedRecipeId(e.target.value)} className="bg-white border border-gray-200 rounded-lg p-2 text-sm outline-none focus:border-black w-full">
+                                                            <option value="" disabled>Seleziona Ricetta...</option>
+                                                            {recipesDb.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                                                            {recipesDb.length === 0 ? <option disabled value="">Nessuna ricetta salvata</option> : null}
+                                                        </select>
+                                                        <div className="flex gap-2">
+                                                            <button onClick={() => addIngredient(meal.id)} className="flex-1 bg-black text-white px-4 py-2 rounded-lg text-sm font-semibold active:scale-95">Importa Ricetta</button>
+                                                            <button onClick={() => setAddingToMeal(null)} className="bg-gray-200 text-gray-700 px-3 py-2 rounded-lg text-sm font-semibold flex-shrink-0">Annulla</button>
+                                                        </div>
+                                                    </>
+                                                )}
+                                            </div>
+                                        ) : (
+                                            <div className="flex gap-2 mt-2">
+                                                <button onClick={() => {setAddingToMeal(meal.id); setAddingType('food'); setIngredientSearch('');}} className="flex-1 py-2.5 border-2 border-dashed border-gray-300 text-gray-500 rounded-xl text-xs font-semibold hover:bg-gray-50">+ Ingrediente</button>
+                                                <button onClick={() => {setAddingToMeal(meal.id); setAddingType('recipe');}} className="flex-1 py-2.5 border-2 border-dashed border-blue-200 text-blue-500 rounded-xl text-xs font-semibold hover:bg-blue-50">+ Da Ricetta</button>
+                                            </div>
+                                        )
+                                    )}
+                                </div>
+                            ))}
+
+                            {isEditingPlan && (
+                                <button onClick={addMeal} className="w-full bg-black text-white font-bold text-lg py-4 rounded-[24px] shadow-md active:scale-[0.98] transition-transform mt-4">
+                                    + Aggiungi Pasto
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                );
+            };
+
+            const renderSpesaView = () => {
+                const toggleFullPurchase = (key) => {
+                    const current = purchases[key] || { done: false, partial: 0 };
+                    setPurchases(prev => ({ ...prev, [key]: { ...current, done: !current.done, partial: 0 } }));
+                };
+
+                const updatePartialPurchase = (key, val) => {
+                    const amount = Number(val);
+                    setPurchases(prev => ({ ...prev, [key]: { done: false, partial: amount } }));
+                };
+
+                const addExtra = (e) => {
+                    e.preventDefault();
+                    if(newExtra.trim()) {
+                        setExtraItems([{ 
+                            id: Date.now().toString(), 
+                            name: newExtra.trim(), 
+                            qty: newExtraQty,
+                            unit: newExtraUnit, 
+                            done: false 
+                        }, ...extraItems]);
+                        setNewExtra('');
+                        setNewExtraQty('');
+                        setNewExtraUnit('');
+                    }
+                };
+
+                return (
+                    <div className="pb-28 p-4">
+                        <div className="flex items-center gap-3 mt-4 mb-6">
+                            <h1 className="text-3xl font-bold text-gray-900">Spesa</h1>
+                            <button onClick={() => setIsConfiguring(!isConfiguring)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${isConfiguring ? 'bg-black text-white border-black' : 'bg-gray-100 text-black border-gray-200'}`}>
+                                <IconSettings /> <span>{isConfiguring ? 'Chiudi' : 'Scegli Date'}</span>
+                            </button>
+                        </div>
+
+                        {isConfiguring && (
+                            <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6">
+                                <h2 className="text-sm font-bold text-gray-800 mb-3">Scegli i giorni da includere:</h2>
+                                <div className="flex gap-4 items-center">
+                                    <div className="flex flex-col flex-1">
+                                        <label className="text-xs text-gray-500 font-semibold mb-1">Dal</label>
+                                        <input type="date" value={spesaStartDate} onChange={e => setSpesaStartDate(e.target.value)} className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-2 text-sm outline-none font-medium" />
+                                    </div>
+                                    <div className="flex flex-col flex-1">
+                                        <label className="text-xs text-gray-500 font-semibold mb-1">Al</label>
+                                        <input type="date" value={spesaEndDate} onChange={e => setSpesaEndDate(e.target.value)} className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-2 text-sm outline-none font-medium" />
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {!showExtraModal ? (
+                            <button onClick={() => setShowExtraModal(true)} className="w-full bg-white border border-gray-200 text-gray-800 font-bold py-4 rounded-[24px] shadow-sm active:scale-[0.98] transition-transform flex items-center justify-center gap-2 mb-6">
+                                <span>➕ Aggiungi Extra</span>
+                                {extraItems.length > 0 && <span className="bg-black text-white text-xs px-2 py-0.5 rounded-full">{extraItems.length}</span>}
+                            </button>
+                        ) : (
+                            <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-200 mb-6 animate-fadeIn">
+                                <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                    <h2 className="text-lg font-bold text-gray-800">Extra</h2>
+                                    <div className="flex gap-2">
+                                        <button onClick={() => { setIsEditingExtra(!isEditingExtra); setSelectedExtras([]); }} className={`text-xs font-bold px-3 py-1.5 rounded-full ${isEditingExtra ? 'bg-black text-white' : 'bg-gray-100 text-gray-500'}`}>
+                                            {isEditingExtra ? 'Fine' : 'Modifica'}
+                                        </button>
+                                        <button onClick={() => setShowExtraModal(false)} className="text-xs text-gray-500 font-bold bg-gray-100 px-3 py-1.5 rounded-full">
+                                            Chiudi
+                                        </button>
+                                    </div>
+                                </div>
+                                
+                                <form onSubmit={addExtra} className="flex flex-col gap-2 mb-4">
+                                    <input type="text" value={newExtra} onChange={(e) => setNewExtra(e.target.value)} placeholder="Nome prodotto..." className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-2 outline-none focus:border-black text-sm" required />
+                                    <div className="flex gap-2">
+                                        <input type="number" placeholder="Q.tà (opz)" value={newExtraQty} onChange={e => setNewExtraQty(e.target.value)} className="w-1/3 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none text-sm focus:border-black" />
+                                        <select value={newExtraUnit} onChange={e => setNewExtraUnit(e.target.value)} className="w-1/3 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none text-sm focus:border-black">
+                                             <option value="">Unità</option>
+                                             <option value="g">g</option>
+                                             <option value="kg">kg</option>
+                                             <option value="pz">pz</option>
+                                             <option value="L">L</option>
+                                        </select>
+                                        <button type="submit" className="w-1/3 bg-black text-white py-2 rounded-xl font-medium active:scale-95 text-sm">Add</button>
+                                    </div>
+                                </form>
+
+                                {isEditingExtra && extraItems.length > 0 && (
+                                    <div className="flex justify-between items-center mb-3 bg-gray-50 p-2 rounded-lg border border-gray-200">
+                                        <button 
+                                            onClick={() => setSelectedExtras(selectedExtras.length === extraItems.length ? [] : extraItems.map(e => e.id))}
+                                            className="text-xs font-bold px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-gray-700"
+                                        >
+                                            {selectedExtras.length === extraItems.length ? 'Deseleziona Tutti' : 'Seleziona Tutti'}
+                                        </button>
+                                        {selectedExtras.length > 0 && (
+                                            <button onClick={() => {
+                                                setExtraItems(prev => prev.filter(item => !selectedExtras.includes(item.id)));
+                                                setSelectedExtras([]);
+                                            }} className="text-xs font-bold px-3 py-1.5 bg-red-50 text-red-600 rounded-lg">
+                                                Elimina ({selectedExtras.length})
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
+
+                                <div className="space-y-3 max-h-48 overflow-y-auto no-scrollbar">
+                                    {extraItems.length === 0 && <p className="text-xs text-gray-400">Nessun extra inserito.</p>}
+                                    {extraItems.map(item => (
+                                        <div key={item.id} className="flex items-center justify-between group">
+                                            <div className="flex items-center gap-3">
+                                                {isEditingExtra ? (
+                                                    <input 
+                                                        type="checkbox" 
+                                                        className="ios-checkbox scale-75 origin-left" 
+                                                        checked={selectedExtras.includes(item.id)}
+                                                        onChange={() => setSelectedExtras(prev => prev.includes(item.id) ? prev.filter(id => id !== item.id) : [...prev, item.id])}
+                                                    />
+                                                ) : (
+                                                    <input type="checkbox" className="ios-checkbox" checked={item.done} onChange={() => setExtraItems(extraItems.map(i => i.id === item.id ? { ...i, done: !i.done } : i))} />
+                                                )}
+                                                <span className={`font-medium ${!isEditingExtra && item.done ? 'line-through text-gray-400' : 'text-gray-800'}`}>
+                                                    {item.name} {item.qty ? `- ${item.qty}` : ''}{item.unit ? `${item.unit}` : ''}
+                                                </span>
+                                            </div>
+                                            {isEditingExtra && (
+                                                <button onClick={() => setExtraItems(extraItems.filter(i => i.id !== item.id))} className="text-red-500 bg-red-50 rounded-full w-7 h-7 flex items-center justify-center font-bold">×</button>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+                        
+                        <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6">
+                            <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                <h2 className="text-lg font-bold text-gray-800">Da Acquistare</h2>
+                                <div className="flex gap-2">
+                                    {hiddenGroceries.length > 0 && (
+                                        <button onClick={() => setHiddenGroceries([])} className="text-xs text-orange-600 font-bold bg-orange-50 px-3 py-1.5 rounded-full">
+                                            Ripristina
+                                        </button>
+                                    )}
+                                    <button onClick={() => { setIsEditingGroceries(!isEditingGroceries); setSelectedGroceries([]); }} className={`text-xs font-bold px-3 py-1.5 rounded-full ${isEditingGroceries ? 'bg-black text-white' : 'bg-gray-100 text-gray-500'}`}>
+                                        {isEditingGroceries ? 'Fine' : 'Modifica'}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {isEditingGroceries && groceryList.length > 0 && (
+                                <div className="flex justify-between items-center mb-3 bg-gray-50 p-2 rounded-lg border border-gray-200">
+                                    <button 
+                                        onClick={() => setSelectedGroceries(selectedGroceries.length === groceryList.length ? [] : groceryList.map(g => g.key))}
+                                        className="text-xs font-bold px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-gray-700"
+                                    >
+                                        {selectedGroceries.length === groceryList.length ? 'Deseleziona Tutti' : 'Seleziona Tutti'}
+                                    </button>
+                                    {selectedGroceries.length > 0 && (
+                                        <button onClick={() => {
+                                            setHiddenGroceries(prev => [...prev, ...selectedGroceries]);
+                                            setSelectedGroceries([]);
+                                        }} className="text-xs font-bold px-3 py-1.5 bg-red-50 text-red-600 rounded-lg">
+                                            Nascondi ({selectedGroceries.length})
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+
+                            {groceryList.length === 0 && <p className="text-gray-400 text-sm">Nessun ingrediente in lista. Controlla il piano o espandi le date.</p>}
+                            
+                            <div className="space-y-3">
+                                {groceryList.map(item => {
+                                    const pur = purchases[item.key] || { done: false, partial: 0 };
+                                    const remaining = pur.done ? 0 : Math.max(0, item.target - pur.partial);
+                                    const isFullyBought = pur.done || remaining === 0;
+
+                                    return (
+                                        <div key={item.key} className={`border rounded-xl transition-all duration-300 ${isFullyBought && !isEditingGroceries ? 'bg-gray-50 opacity-60 border-gray-100' : 'bg-white border-gray-200 shadow-sm'}`}>
+                                            <div className="flex items-center justify-between p-3">
+                                                <div className="flex items-center gap-3">
+                                                    {isEditingGroceries ? (
+                                                        <input 
+                                                            type="checkbox" 
+                                                            className="ios-checkbox scale-75 origin-left" 
+                                                            checked={selectedGroceries.includes(item.key)}
+                                                            onChange={() => setSelectedGroceries(prev => prev.includes(item.key) ? prev.filter(k => k !== item.key) : [...prev, item.key])}
+                                                        />
+                                                    ) : (
+                                                        <input type="checkbox" className="ios-checkbox" checked={isFullyBought} onChange={() => toggleFullPurchase(item.key)} />
+                                                    )}
+                                                    <div>
+                                                        <div className={`font-semibold text-gray-800 ${isFullyBought && !isEditingGroceries ? 'line-through' : ''}`}>{item.name}</div>
+                                                        <div className="text-xs text-gray-500">
+                                                            {remaining > 0 ? (
+                                                                <span className="text-orange-500 font-medium">Mancano: {remaining}{item.unit}</span>
+                                                            ) : (
+                                                                <span className="text-green-500 font-medium">Acquistato</span>
+                                                            )}
+                                                            <span className="ml-1 text-gray-400">(Target: {item.target}{item.unit})</span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                {!isFullyBought && !isEditingGroceries && (
+                                                    <button onClick={() => setActivePartial(activePartial === item.key ? null : item.key)} className="w-8 h-8 flex justify-center items-center text-gray-500 hover:bg-gray-100 rounded-full font-bold">⋮</button>
+                                                )}
+                                                {isEditingGroceries && (
+                                                    <button onClick={() => setHiddenGroceries(prev => [...prev, item.key])} className="text-red-500 bg-red-50 rounded-full w-7 h-7 flex items-center justify-center font-bold">×</button>
+                                                )}
+                                            </div>
+
+                                            {activePartial === item.key && !isFullyBought && !isEditingGroceries && (
+                                                <div className="px-3 pb-3 pt-2 border-t border-gray-100 bg-gray-50 rounded-b-xl flex items-center gap-2">
+                                                    <span className="text-xs text-gray-600 font-medium">Q.tà già presa:</span>
+                                                    <input type="number" value={pur.partial || ''} onChange={(e) => updatePartialPurchase(item.key, e.target.value)} className="w-20 bg-white border border-gray-200 rounded px-2 py-1 text-sm outline-none focus:border-black" placeholder="es. 200" />
+                                                    <span className="text-xs text-gray-500">{item.unit}</span>
+                                                    <button onClick={() => setActivePartial(null)} className="ml-auto text-xs bg-black text-white px-3 py-1.5 rounded-lg font-medium">Ok</button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )
+                                })}
+                            </div>
+                        </div>
+                    </div>
+                );
+            };
+
+            const renderMacroView = () => {
+                const ProgressBar = ({ label, eaten, planned, goal, colorClass }) => {
+                    const pctEaten = Math.min((eaten / goal) * 100, 100) || 0;
+                    const pctPlanned = Math.min((planned / goal) * 100, 100) || 0;
+                    return (
+                        <div className="mb-5">
+                            <div className="flex justify-between text-sm font-bold mb-1.5 text-gray-800">
+                                <span>{label}</span>
+                                <span>{Math.round(eaten)} / {goal}</span>
+                            </div>
+                            <div className="h-5 bg-gray-100 rounded-full relative overflow-hidden">
+                                <div className="absolute top-0 left-0 h-full bg-gray-200 rounded-full transition-all duration-500" style={{ width: `${pctPlanned}%` }}></div>
+                                <div className={`absolute top-0 left-0 h-full ${colorClass} rounded-full transition-all duration-500`} style={{ width: `${pctEaten}%` }}></div>
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500 mt-1 text-right">
+                                Pianificato: {Math.round(planned)}
+                            </div>
+                        </div>
+                    );
+                };
+
+                return (
+                    <div className="pb-28 p-4">
+                        <div className="flex justify-between items-start mb-6 mt-4">
+                            <div className="flex items-center gap-3">
+                                <h1 className="text-3xl font-bold text-gray-900">Macros</h1>
+                                <button onClick={() => setShowSettings(!showSettings)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${showSettings ? 'bg-black text-white border-black' : 'bg-gray-100 text-black border-gray-200'}`}>
+                                    <IconSettings /> <span>{showSettings ? 'Chiudi' : 'Obiettivi'}</span>
+                                </button>
+                            </div>
+                            <div className="relative flex flex-col items-end">
+                                <input 
+                                    type="date" 
+                                    value={selectedDate} 
+                                    onChange={e => setSelectedDate(e.target.value)} 
+                                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                                />
+                                <div className="text-xs font-bold bg-black text-white px-3 py-1.5 rounded-full flex items-center gap-1.5">
+                                    {getWeekday(selectedDate)}
+                                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                                </div>
+                                <span className="text-[11px] text-gray-500 font-semibold mt-1">{selectedDate.split('-').reverse().join('/')}</span>
+                            </div>
+                        </div>
+
+                        {showSettings && (
+                            <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-200 mb-6 bg-gray-50">
+                                <h2 className="text-sm font-bold text-gray-800 mb-4">Imposta Obiettivi Giornalieri</h2>
+                                <div className="grid grid-cols-2 gap-3 mb-4">
+                                    <div>
+                                        <label className="text-xs text-gray-500 font-semibold">Kcal</label>
+                                        <input type="number" value={tempGoals.kcal} onChange={e => setTempGoals({...tempGoals, kcal: Number(e.target.value)})} className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm outline-none" />
+                                    </div>
+                                    <div>
+                                        <label className="text-xs text-gray-500 font-semibold">Carbo (g)</label>
+                                        <input type="number" value={tempGoals.c} onChange={e => setTempGoals({...tempGoals, c: Number(e.target.value)})} className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm outline-none" />
+                                    </div>
+                                    <div>
+                                        <label className="text-xs text-gray-500 font-semibold">Pro (g)</label>
+                                        <input type="number" value={tempGoals.p} onChange={e => setTempGoals({...tempGoals, p: Number(e.target.value)})} className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm outline-none" />
+                                    </div>
+                                    <div>
+                                        <label className="text-xs text-gray-500 font-semibold">Grassi (g)</label>
+                                        <input type="number" value={tempGoals.f} onChange={e => setTempGoals({...tempGoals, f: Number(e.target.value)})} className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm outline-none" />
+                                    </div>
+                                </div>
+                                <button onClick={() => {setGoals(tempGoals); setShowSettings(false);}} className="w-full bg-black text-white font-bold py-2.5 rounded-xl text-sm">Salva Obiettivi</button>
+                            </div>
+                        )}
+
+                        <div className="bg-white rounded-[24px] p-6 shadow-sm border border-gray-100 mb-6 text-center relative overflow-hidden">
+                            <div className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Kcal Consumate</div>
+                            <div className="text-6xl font-black text-gray-900 my-1">{Math.round(stats.eaten.kcal)}</div>
+                            <div className="text-sm font-semibold text-gray-500 mt-2">Su {goals.kcal} kcal obiettivo</div>
+                            <div className="text-sm font-semibold text-blue-500 mt-1">({Math.round(stats.planned.kcal)} kcal previste dal piano)</div>
+                        </div>
+
+                        <div className="bg-white rounded-[24px] p-6 shadow-sm border border-gray-100 mb-6">
+                            <ProgressBar label="Carboidrati (g)" eaten={stats.eaten.c} planned={stats.planned.c} goal={goals.c} colorClass="bg-green-500" />
+                            <ProgressBar label="Proteine (g)" eaten={stats.eaten.p} planned={stats.planned.p} goal={goals.p} colorClass="bg-blue-500" />
+                            <ProgressBar label="Grassi (g)" eaten={stats.eaten.f} planned={stats.planned.f} goal={goals.f} colorClass="bg-yellow-500" />
+                        </div>
+                    </div>
+                );
+            };
+
+            const renderFisicoView = () => {
+                const saveWeight = (overwrite = false) => {
+                    let newLogs;
+                    if (overwrite) {
+                        newLogs = weightLogs.map(item => item.date === date ? { date, weight: Number(weight) } : item);
+                    } else if (editingWeightDate) {
+                        newLogs = weightLogs.map(item => item.date === editingWeightDate ? { date, weight: Number(weight) } : item);
+                    } else {
+                        newLogs = [...weightLogs, { date, weight: Number(weight) }];
+                    }
+                    const uniqueLogsMap = newLogs.reduce((acc, curr) => { acc[curr.date] = curr; return acc; }, {});
+                    const sortedLogs = Object.values(uniqueLogsMap).sort((a,b) => new Date(a.date) - new Date(b.date));
+                    
+                    setWeightLogs(sortedLogs);
+                    setWeight('');
+                    setDate(todayStr);
+                    setEditingWeightDate(null);
+                };
+
+                const addWeightLog = (e) => {
+                    e.preventDefault();
+                    if(weight && date) {
+                        const existingIndex = weightLogs.findIndex(item => item.date === date);
+                        
+                        if (existingIndex > -1 && editingWeightDate !== date) {
+                            setUiModal({
+                                message: `Esiste già una misurazione per la data ${date}. Vuoi sovrascriverla?`,
+                                onConfirm: () => saveWeight(true)
+                            });
+                        } else {
+                            saveWeight(false);
+                        }
+                    }
+                };
+
+                const startEdit = (log) => { setDate(log.date); setWeight(log.weight); setEditingWeightDate(log.date); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+                
+                const deleteWeightLog = (targetDate) => {
+                    setUiModal({
+                        message: `Vuoi eliminare la misurazione del ${targetDate}?`,
+                        onConfirm: () => {
+                            setWeightLogs(weightLogs.filter(item => item.date !== targetDate));
+                            if(editingWeightDate === targetDate) { setEditingWeightDate(null); setWeight(''); setDate(todayStr); }
+                        }
+                    });
+                };
+
+                const deleteSelectedWeights = () => {
+                    setUiModal({
+                        message: `Vuoi eliminare ${selectedWeights.length} misurazioni selezionate?`,
+                        onConfirm: () => {
+                            setWeightLogs(prev => prev.filter(item => !selectedWeights.includes(item.date)));
+                            setSelectedWeights([]);
+                        }
+                    });
+                };
+
+                const cancelEdit = () => { setEditingWeightDate(null); setWeight(''); setDate(todayStr); };
+
+                return (
+                    <div className="pb-28 p-4">
+                        <div className="flex items-center gap-3 mt-4 mb-6">
+                            <h1 className="text-3xl font-bold text-gray-900">Progresso</h1>
+                            <button onClick={() => { setIsEditingFisico(!isEditingFisico); setTempTargetWeight(goals.targetWeight || 80); setSelectedWeights([]); }} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${isEditingFisico ? 'bg-black text-white border-black' : 'bg-gray-100 text-black border-gray-200'}`}>
+                                <IconSettings /> <span>{isEditingFisico ? 'Chiudi' : 'Gestisci Dati'}</span>
+                            </button>
+                        </div>
+
+                        {isEditingFisico && (
+                            <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-200 mb-6 bg-gray-50">
+                                <h2 className="text-sm font-bold text-gray-800 mb-3">Imposta Obiettivo di Peso (kg)</h2>
+                                <div className="flex gap-2">
+                                    <input 
+                                        type="number" 
+                                        step="0.1" 
+                                        value={tempTargetWeight} 
+                                        onChange={e => setTempTargetWeight(e.target.value)} 
+                                        className="flex-1 bg-white border border-gray-200 rounded-xl px-3 py-2 text-sm outline-none font-bold text-center" 
+                                    />
+                                    <button 
+                                        onClick={() => {
+                                            setGoals(prev => ({ ...prev, targetWeight: Number(tempTargetWeight) || 80 }));
+                                            setIsEditingFisico(false);
+                                        }} 
+                                        className="bg-black text-white px-6 py-2 rounded-xl font-bold text-sm active:scale-95"
+                                    >
+                                        Salva
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="bg-white rounded-[24px] p-4 shadow-sm border border-gray-100 h-80 pt-6 mb-6">
+                            {LineChart && weightLogs.length > 0 ? (
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <LineChart data={weightLogs} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f0f0f0" />
+                                        <XAxis dataKey="date" tick={{fontSize: 10, fill: '#999', fontWeight: 600}} tickFormatter={(val) => typeof val === 'string' ? val.substring(5,10).replace('-','/') : ''} axisLine={false} tickLine={false} />
+                                        <YAxis domain={['dataMin - 1', 'dataMax + 1']} tick={{fontSize: 12, fontWeight: 'bold', fill: '#000'}} axisLine={false} tickLine={false} />
+                                        <Tooltip contentStyle={{ borderRadius: '16px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)', padding: '10px' }} itemStyle={{ color: 'black', fontWeight: 'bold' }} labelStyle={{ color: '#666', fontSize: '12px', marginBottom: '4px' }} />
+                                        <ReferenceLine y={Number(goals.targetWeight) || 80} stroke="#10b981" strokeDasharray="4 4" strokeWidth={2} />
+                                        <Line type="monotone" dataKey="weight" name="Peso (kg)" stroke="#000" strokeWidth={4} dot={{ r: 5, fill: '#000', strokeWidth: 2, stroke: '#fff' }} activeDot={{ r: 7 }} />
+                                    </LineChart>
+                                </ResponsiveContainer>
+                            ) : ( 
+                                <div className="w-full h-full flex flex-col items-center justify-center text-gray-400 font-medium text-center">
+                                    <p className="text-sm">Nessun grafico disponibile</p>
+                                    <p className="text-xs text-gray-300 mt-1">Aggiungi almeno una misurazione per vederlo</p>
+                                </div> 
+                            )}
+                        </div>
+                        
+                        <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6">
+                            <div className="flex justify-between items-center mb-3">
+                                <h2 className="text-sm font-bold text-gray-500 uppercase">
+                                    {editingWeightDate ? `Modifica Misurazione (${editingWeightDate})` : 'Aggiungi Misurazione'}
+                                </h2>
+                                {editingWeightDate && ( <button onClick={cancelEdit} className="text-xs text-red-500 font-semibold">Annulla</button> )}
+                            </div>
+                            <form onSubmit={addWeightLog} className="flex gap-2">
+                                <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="w-[45%] bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none font-medium text-sm focus:border-black" required />
+                                <input type="number" step="0.1" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder="kg" className="w-[30%] bg-gray-50 border border-gray-200 rounded-xl px-2 py-2 outline-none font-bold text-center focus:border-black" required />
+                                <button type="submit" className="w-[25%] bg-black text-white rounded-xl font-bold active:scale-95 transition-transform text-sm">
+                                    {editingWeightDate ? 'Aggiorna' : 'Salva'}
+                                </button>
+                            </form>
+                        </div>
+
+                        <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6">
+                            <h2 className="text-sm font-bold text-gray-500 uppercase mb-3">Storico Misurazioni</h2>
+                            
+                            {isEditingFisico && weightLogs.length > 0 && (
+                                <div className="flex justify-between items-center mb-3 bg-gray-50 p-2 rounded-lg border border-gray-200">
+                                    <button 
+                                        onClick={() => setSelectedWeights(selectedWeights.length === weightLogs.length ? [] : weightLogs.map(l => l.date))}
+                                        className="text-xs font-bold px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-gray-700"
+                                    >
+                                        {selectedWeights.length === weightLogs.length ? 'Deseleziona Tutti' : 'Seleziona Tutti'}
+                                    </button>
+                                    {selectedWeights.length > 0 && (
+                                        <button onClick={deleteSelectedWeights} className="text-xs font-bold px-3 py-1.5 bg-red-50 text-red-600 rounded-lg">
+                                            Elimina ({selectedWeights.length})
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+
+                            {weightLogs.length === 0 ? (
+                                <p className="text-sm text-gray-400">Nessuna misurazione registrata.</p>
+                            ) : (
+                                <div className="space-y-2 max-h-48 overflow-y-auto no-scrollbar pr-1">
+                                    {[...weightLogs].reverse().map(log => (
+                                        <div key={log.date} className="flex justify-between items-center bg-gray-50 px-4 py-2.5 rounded-xl">
+                                            <div className="flex items-center gap-3">
+                                                {isEditingFisico && (
+                                                    <input 
+                                                        type="checkbox" 
+                                                        className="ios-checkbox scale-75 origin-left" 
+                                                        checked={selectedWeights.includes(log.date)}
+                                                        onChange={() => setSelectedWeights(prev => prev.includes(log.date) ? prev.filter(d => d !== log.date) : [...prev, log.date])}
+                                                    />
+                                                )}
+                                                <div>
+                                                    <span className="font-semibold text-gray-800">{log.date}</span>
+                                                    <span className="ml-3 font-bold text-black">{log.weight} kg</span>
+                                                </div>
+                                            </div>
+                                            {isEditingFisico && (
+                                                <div className="flex gap-2">
+                                                    <button onClick={() => startEdit(log)} className="text-xs font-semibold bg-blue-50 text-blue-600 px-3 py-1.5 rounded-lg active:scale-95">Modifica</button>
+                                                    <button onClick={() => deleteWeightLog(log.date)} className="text-xs font-semibold bg-red-50 text-red-600 px-3 py-1.5 rounded-lg active:scale-95">Elimina</button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                );
+            };
+
+            const renderDatabaseView = () => {
+                const handleAddOrEdit = (e) => {
+                    e.preventDefault();
+                    if(newFood.name && newFood.kcal !== '' && newFood.p !== '' && newFood.c !== '' && newFood.f !== '') {
+                        if(editingFoodId) {
+                            setFoodDb(foodDb.map(f => f.id === editingFoodId ? { ...f, name: newFood.name, unit: newFood.unit, kcal: Number(newFood.kcal), p: Number(newFood.p), c: Number(newFood.c), f: Number(newFood.f) } : f));
+                            setEditingFoodId(null);
+                        } else {
+                            setFoodDb([{ id: 'f' + Date.now(), name: newFood.name, unit: newFood.unit, kcal: Number(newFood.kcal), p: Number(newFood.p), c: Number(newFood.c), f: Number(newFood.f) }, ...foodDb]);
+                        }
+                        setNewFood({ name: '', unit: 'g', kcal: '', p: '', c: '', f: '' });
+                    }
+                };
+                
+                const startEditFood = (food) => {
+                    setNewFood({ name: food.name, unit: food.unit, kcal: food.kcal, p: food.p, c: food.c, f: food.f });
+                    setEditingFoodId(food.id);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                };
+
+                const toggleFoodSelection = (id) => {
+                    setSelectedFoods(prev => prev.includes(id) ? prev.filter(fId => fId !== id) : [...prev, id]);
+                };
+
+                const deleteSelectedFoods = () => {
+                    setUiModal({
+                        message: `Vuoi eliminare ${selectedFoods.length} alimenti selezionati?`,
+                        onConfirm: () => {
+                            setFoodDb(prev => prev.filter(f => !selectedFoods.includes(f.id)));
+                            setSelectedFoods([]);
+                        }
+                    });
+                };
+
+                const handleCSVImport = (event) => {
+                    const file = event.target.files[0];
+                    if (file) {
+                        const reader = new FileReader();
+                        reader.onload = (e) => {
+                            const text = e.target.result;
+                            const lines = text.split('\n');
+                            const newFoods = [];
+
+                            let separator = ',';
+                            if (lines.length > 1 && lines[1].indexOf(';') > -1) {
+                                separator = ';';
+                            }
+
+                            for (let i = 1; i < lines.length; i++) {
+                                const line = lines[i].trim();
+                                if (!line) continue;
+                                
+                                const cols = line.split(separator).map(c => c.trim().replace(/^["']|["']$/g, ''));
+                                if (cols.length >= 5) {
+                                    const parseNum = (str) => parseFloat((str || '0').replace(',', '.'));
+                                    
+                                    let name = cols[0];
+                                    let unit = 'g';
+                                    let kcal, p, c, f;
+
+                                    const secondColIsUnit = isNaN(parseNum(cols[1])) || ['g', 'ml', 'kg', 'pz', 'L', 'porzione'].includes(cols[1].toLowerCase());
+
+                                    if (secondColIsUnit && cols.length >= 6) {
+                                        unit = cols[1] || 'g';
+                                        kcal = parseNum(cols[2]);
+                                        p = parseNum(cols[3]);
+                                        c = parseNum(cols[4]);
+                                        f = parseNum(cols[5]);
+                                    } else {
+                                        unit = 'g';
+                                        kcal = parseNum(cols[1]);
+                                        p = parseNum(cols[2]);
+                                        c = parseNum(cols[3]);
+                                        f = parseNum(cols[4]);
+                                    }
+
+                                    newFoods.push({
+                                        id: 'f_csv_' + Date.now() + '_' + i,
+                                        name: name,
+                                        unit: unit,
+                                        kcal: Number(kcal.toFixed(1)),
+                                        p: Number(p.toFixed(1)),
+                                        c: Number(c.toFixed(1)),
+                                        f: Number(f.toFixed(1))
+                                    });
+                                }
+                            }
+
+                            if(newFoods.length > 0) {
+                                setFoodDb(prev => {
+                                    const existingNames = new Set(prev.map(f => f.name.toLowerCase()));
+                                    const uniqueNewFoods = newFoods.filter(f => !existingNames.has(f.name.toLowerCase()));
+                                    return [...uniqueNewFoods, ...prev];
+                                });
+                                setUiModal({ message: `${newFoods.length} nuovi alimenti importati con successo!` });
+                            } else {
+                                setUiModal({ message: "Nessun alimento importato. Controlla che il file CSV contenga i valori nutrizionali." });
+                            }
+                        };
+                        reader.readAsText(file);
+                    }
+                    event.target.value = '';
+                };
+
+                const saveRecipe = () => {
+                    if(!editingRecipe.name.trim()) return setUiModal({ message: "Inserisci un nome per la ricetta." });
+                    if(editingRecipe.ingredients.length === 0) return setUiModal({ message: "Aggiungi almeno un ingrediente." });
+                    
+                    const existingIndex = recipesDb.findIndex(r => r.id === editingRecipe.id);
+                    if (existingIndex > -1) {
+                        setRecipesDb(prev => prev.map(r => r.id === editingRecipe.id ? editingRecipe : r));
+                    } else {
+                        setRecipesDb([{ ...editingRecipe, id: Date.now().toString() }, ...recipesDb]);
+                    }
+                    setEditingRecipe(null);
+                };
+
+                const addIngredientToRecipe = () => {
+                    if(!newIngAmount || isNaN(newIngAmount) || Number(newIngAmount) <= 0) return setUiModal({ message: "Inserisci una quantità valida." });
+                    let foodIdToUse = selectedFoodId || filteredFoods[0]?.id;
+                    if(!foodIdToUse) return setUiModal({ message: "Seleziona un alimento." });
+                    
+                    const food = foodDb.find(f => f.id === foodIdToUse);
+                    if(!food) return setUiModal({ message: "Alimento non trovato." });
+                    
+                    const amount = Number(newIngAmount);
+                    const ing = {
+                        id: Date.now().toString(),
+                        foodId: food.id,
+                        name: food.name,
+                        unit: food.unit,
+                        amount: amount,
+                        kcal: (food.kcal * amount / 100).toFixed(1),
+                        p: (food.p * amount / 100).toFixed(1),
+                        c: (food.c * amount / 100).toFixed(1),
+                        f: (food.f * amount / 100).toFixed(1)
+                    };
+
+                    setEditingRecipe(prev => ({
+                        ...prev,
+                        ingredients: [...prev.ingredients, ing]
+                    }));
+                    setNewIngAmount('');
+                    setIngredientSearch('');
+                };
+
+                const deleteRecipe = (id) => {
+                    setUiModal({
+                        message: "Vuoi eliminare questa ricetta?",
+                        onConfirm: () => setRecipesDb(recipesDb.filter(r => r.id !== id))
+                    });
+                };
+                
+                // --- NUOVE FUNZIONI DI BACKUP ---
+                const exportBackup = () => {
+                    const data = {
+                        nutri_food_db: localStorage.getItem('nutri_food_db'),
+                        nutri_recipes: localStorage.getItem('nutri_recipes'),
+                        nutri_plan: localStorage.getItem('nutri_plan'),
+                        nutri_daily_logs: localStorage.getItem('nutri_daily_logs'),
+                        nutri_extra_v2: localStorage.getItem('nutri_extra_v2'),
+                        nutri_weight: localStorage.getItem('nutri_weight'),
+                        nutri_goals: localStorage.getItem('nutri_goals'),
+                        nutri_purchases_v2: localStorage.getItem('nutri_purchases_v2'),
+                        nutri_hidden_groceries: localStorage.getItem('nutri_hidden_groceries')
+                    };
+                    
+                    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `DieTin_Backup_${new Date().toISOString().split('T')[0]}.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                };
+
+                const importBackup = (event) => {
+                    const file = event.target.files[0];
+                    if (!file) return;
+                    
+                    const reader = new FileReader();
+                    reader.onload = (e) => {
+                        try {
+                            const data = JSON.parse(e.target.result);
+                            Object.keys(data).forEach(key => {
+                                if (data[key] && key.startsWith('nutri_')) {
+                                    localStorage.setItem(key, data[key]);
+                                }
+                            });
+                            setUiModal({
+                                message: "Backup ripristinato con successo! L'app verrà riavviata per caricare i dati.",
+                                onConfirm: () => window.location.reload()
+                            });
+                        } catch (err) {
+                            setUiModal({ message: "Errore. Il file selezionato non è un backup valido di DieTin." });
+                        }
+                    };
+                    reader.readAsText(file);
+                    event.target.value = '';
+                };
+
+                return (
+                    <div className="pb-28 p-4">
+                        <div className="flex items-center gap-3 mt-4 mb-6">
+                            <h1 className="text-3xl font-bold text-gray-900">Database</h1>
+                            <button onClick={() => { setIsEditingDb(!isEditingDb); setSelectedFoods([]); }} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors ${isEditingDb ? 'bg-black text-white border-black' : 'bg-gray-100 text-black border-gray-200'}`}>
+                                <IconSettings /> <span>{isEditingDb ? 'Chiudi' : 'Gestisci'}</span>
+                            </button>
+                        </div>
+                        
+                        <div className="flex bg-gray-200 p-1 rounded-xl mb-6">
+                            <button onClick={() => setDbTab('alimenti')} className={`flex-1 py-1.5 text-sm font-bold rounded-lg transition-all ${dbTab === 'alimenti' ? 'bg-white shadow-sm text-black' : 'text-gray-500'}`}>Alimenti</button>
+                            <button onClick={() => setDbTab('ricette')} className={`flex-1 py-1.5 text-sm font-bold rounded-lg transition-all ${dbTab === 'ricette' ? 'bg-white shadow-sm text-black' : 'text-gray-500'}`}>Ricette</button>
+                            <button onClick={() => setDbTab('backup')} className={`flex-1 py-1.5 text-sm font-bold rounded-lg transition-all ${dbTab === 'backup' ? 'bg-white shadow-sm text-black' : 'text-gray-500'}`}>Backup</button>
+                        </div>
+
+                        {dbTab === 'backup' && (
+                            <div className="bg-white rounded-[24px] p-6 shadow-sm border border-gray-100">
+                                <h2 className="text-lg font-bold text-gray-800 mb-2">Backup Completo App</h2>
+                                <p className="text-sm text-gray-500 mb-4">Salva o ripristina in un unico file <strong>tutto</strong> il contenuto dell'app: il tuo <strong>Piano Alimentare</strong> (settimanale e giornaliero), il database alimenti, le ricette, la spesa e lo storico del peso.</p>
+                                
+                                <div className="bg-gray-50 rounded-2xl p-4 mb-6 border border-gray-200 grid grid-cols-2 gap-2 text-xs">
+                                    <div className="font-semibold text-gray-600">📅 Giorni pianificati: <span className="text-black font-bold">{Object.values(basePlan).filter(d => d.length > 0).length}/7 + {Object.keys(dailyLogs).length} log</span></div>
+                                    <div className="font-semibold text-gray-600">🍎 Alimenti: <span className="text-black font-bold">{foodDb.length}</span></div>
+                                    <div className="font-semibold text-gray-600">🍲 Ricette: <span className="text-black font-bold">{recipesDb.length}</span></div>
+                                    <div className="font-semibold text-gray-600">⚖️ Pesate: <span className="text-black font-bold">{weightLogs.length}</span></div>
+                                </div>
+
+                                <div className="space-y-4">
+                                    <div className="border border-blue-100 bg-blue-50 p-4 rounded-2xl">
+                                        <h3 className="font-bold text-blue-900 mb-1">1. Esporta Tutto (Piano + Dati)</h3>
+                                        <p className="text-xs text-blue-700 mb-3">Scarica un file `.json` sul dispositivo con l'intero piano alimentare e tutti i tuoi dati.</p>
+                                        <button onClick={exportBackup} className="w-full bg-blue-600 text-white font-bold py-3 rounded-xl active:scale-95 transition-transform text-sm">
+                                            📥 Scarica Backup Completo
+                                        </button>
+                                    </div>
+                                    
+                                    <div className="border border-green-100 bg-green-50 p-4 rounded-2xl">
+                                        <h3 className="font-bold text-green-900 mb-1">2. Ripristina Tutto (Piano + Dati)</h3>
+                                        <p className="text-xs text-green-700 mb-3">Carica un file di backup precedente per riavere subito la tua dieta e il database.</p>
+                                        <label className="w-full bg-green-600 text-white font-bold py-3 rounded-xl active:scale-95 transition-transform text-sm flex justify-center cursor-pointer">
+                                            <span>📤 Carica File di Backup</span>
+                                            <input type="file" accept=".json" onChange={importBackup} className="hidden" />
+                                        </label>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {dbTab === 'alimenti' && (
+                            <>
+                                <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6 transition-colors duration-300" style={editingFoodId ? {backgroundColor: '#f8fafc', borderColor: '#cbd5e1'} : {}}>
+                                    <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                        <h2 className="text-lg font-bold text-gray-800">
+                                            {editingFoodId ? 'Modifica Alimento' : 'Nuovo Alimento (su 100g/ml)'}
+                                        </h2>
+                                        {editingFoodId && (
+                                            <button onClick={() => { setEditingFoodId(null); setNewFood({ name: '', unit: 'g', kcal: '', p: '', c: '', f: '' }); }} className="text-xs text-red-500 font-semibold">Annulla</button>
+                                        )}
+                                    </div>
+                                    <form onSubmit={handleAddOrEdit} className="space-y-3">
+                                        <div className="flex gap-2">
+                                            <input type="text" placeholder="Nome alimento" value={newFood.name} onChange={e => setNewFood({...newFood, name: e.target.value})} className="flex-1 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none focus:border-black text-sm" required />
+                                            <select value={newFood.unit} onChange={e => setNewFood({...newFood, unit: e.target.value})} className="bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none focus:border-black text-sm w-20">
+                                                <option value="g">g</option>
+                                                <option value="ml">ml</option>
+                                            </select>
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <input type="number" step="0.1" placeholder="Kcal" value={newFood.kcal} onChange={e => setNewFood({...newFood, kcal: e.target.value})} className="w-1/4 bg-gray-50 border border-gray-200 rounded-xl px-2 py-2 outline-none focus:border-black text-xs text-center" required />
+                                            <input type="number" step="0.1" placeholder="Pro" value={newFood.p} onChange={e => setNewFood({...newFood, p: e.target.value})} className="w-1/4 bg-gray-50 border border-gray-200 rounded-xl px-2 py-2 outline-none focus:border-black text-xs text-center" required />
+                                            <input type="number" step="0.1" placeholder="Carb" value={newFood.c} onChange={e => setNewFood({...newFood, c: e.target.value})} className="w-1/4 bg-gray-50 border border-gray-200 rounded-xl px-2 py-2 outline-none focus:border-black text-xs text-center" required />
+                                            <input type="number" step="0.1" placeholder="Fat" value={newFood.f} onChange={e => setNewFood({...newFood, f: e.target.value})} className="w-1/4 bg-gray-50 border border-gray-200 rounded-xl px-2 py-2 outline-none focus:border-black text-xs text-center" required />
+                                        </div>
+                                        <button type="submit" className="w-full bg-black text-white font-bold py-3 rounded-xl active:scale-[0.98] transition-transform text-sm">
+                                            {editingFoodId ? 'Salva Modifiche' : 'Aggiungi Alimento'}
+                                        </button>
+                                    </form>
+                                </div>
+                                
+                                <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100">
+                                    <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                        <h2 className="text-lg font-bold text-gray-800">Alimenti Salvati ({foodDb.length})</h2>
+                                    </div>
+                                    
+                                    {isEditingDb && (
+                                        <div className="flex justify-between items-center mb-3 bg-gray-50 p-2 rounded-lg border border-gray-200">
+                                            <div className="flex items-center gap-2">
+                                                <button 
+                                                    onClick={() => setSelectedFoods(selectedFoods.length === foodDb.length ? [] : foodDb.map(f=>f.id))}
+                                                    className="text-xs font-bold px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-gray-700"
+                                                >
+                                                    {selectedFoods.length === foodDb.length ? 'Deseleziona Tutti' : 'Seleziona Tutti'}
+                                                </button>
+                                                {selectedFoods.length > 0 && (
+                                                    <button onClick={deleteSelectedFoods} className="text-xs font-bold px-3 py-1.5 bg-red-50 text-red-600 rounded-lg">
+                                                        Elimina ({selectedFoods.length})
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <label className="text-xs font-bold bg-blue-50 text-blue-600 px-3 py-1.5 rounded-lg cursor-pointer border border-blue-200">
+                                                <span>Importa CSV</span>
+                                                <input type="file" accept=".csv" onChange={handleCSVImport} className="hidden" />
+                                            </label>
+                                        </div>
+                                    )}
+
+                                    <div className="space-y-3 max-h-[50vh] overflow-y-auto pr-2 no-scrollbar">
+                                        {foodDb.length === 0 && <p className="text-sm text-gray-400 text-center">Nessun alimento. Aggiungine uno o importa un CSV.</p>}
+                                        {foodDb.map(f => (
+                                            <div key={f.id} className="flex items-center gap-3 group border-b border-gray-50 pb-2 last:border-0 last:pb-0">
+                                                {isEditingDb && (
+                                                    <input 
+                                                        type="checkbox" 
+                                                        className="ios-checkbox scale-75 origin-left" 
+                                                        checked={selectedFoods.includes(f.id)}
+                                                        onChange={() => toggleFoodSelection(f.id)}
+                                                    />
+                                                )}
+                                                <div className="flex-1">
+                                                    <div className="font-semibold text-gray-800">{f.name}</div>
+                                                    <div className="text-xs text-gray-500">{f.kcal} kcal • P: {f.p} • C: {f.c} • F: {f.f}</div>
+                                                </div>
+                                                {isEditingDb && (
+                                                    <button onClick={() => startEditFood(f)} className="text-blue-600 font-bold px-3 py-1.5 bg-blue-50 rounded-xl text-xs active:bg-blue-100 transition-colors">Modifica</button>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            </>
+                        )}
+
+                        {dbTab === 'ricette' && (
+                            <>
+                                {editingRecipe ? (
+                                    <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100 mb-6">
+                                        <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                            <h2 className="text-lg font-bold text-gray-800">Componi Ricetta</h2>
+                                        </div>
+                                        <input type="text" placeholder="Nome ricetta (es. Pasta al Ragù)" value={editingRecipe.name} onChange={e => setEditingRecipe({...editingRecipe, name: e.target.value})} className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 outline-none focus:border-black text-sm mb-4 font-bold" />
+                                        
+                                        <div className="space-y-2 mb-4">
+                                            {editingRecipe.ingredients.length === 0 && <p className="text-xs text-gray-400">Nessun ingrediente aggiunto.</p>}
+                                            {editingRecipe.ingredients.map(ing => (
+                                                <div key={ing.id} className="flex justify-between items-center text-sm bg-gray-50 px-3 py-2 rounded-lg">
+                                                    <div>
+                                                        <span className="font-semibold">{ing.name}</span>
+                                                        <span className="text-gray-500 text-xs ml-2">{ing.amount}{ing.unit}</span>
+                                                    </div>
+                                                    <button onClick={() => setEditingRecipe({...editingRecipe, ingredients: editingRecipe.ingredients.filter(i => i.id !== ing.id)})} className="text-red-400 font-bold">×</button>
+                                                </div>
+                                            ))}
+                                        </div>
+
+                                        <div className="bg-gray-50 rounded-xl p-3 flex flex-col gap-3 mb-6 border border-dashed border-gray-300">
+                                            <input 
+                                                type="text" 
+                                                placeholder="Cerca ingrediente da aggiungere..." 
+                                                value={ingredientSearch}
+                                                onChange={e => setIngredientSearch(e.target.value)}
+                                                className="bg-white border border-gray-200 rounded-lg p-2 text-sm outline-none w-full"
+                                            />
+                                            <select value={selectedFoodId} onChange={e => setSelectedFoodId(e.target.value)} className="bg-white border border-gray-200 rounded-lg p-2 text-sm outline-none focus:border-black w-full">
+                                                {filteredFoods.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+                                                {filteredFoods.length === 0 ? <option disabled value="">Nessun risultato</option> : null}
+                                            </select>
+                                            <div className="flex gap-2">
+                                                <input type="number" placeholder="Q.tà" value={newIngAmount} onChange={e => setNewIngAmount(e.target.value)} className="flex-1 border border-gray-200 rounded-lg p-2 text-sm outline-none focus:border-black min-w-[80px]" />
+                                                <button onClick={addIngredientToRecipe} className="bg-black text-white px-4 py-2 rounded-lg text-sm font-semibold active:scale-95">Add</button>
+                                            </div>
+                                        </div>
+
+                                        <div className="flex gap-2">
+                                            <button onClick={() => setEditingRecipe(null)} className="flex-1 bg-gray-100 text-gray-700 font-bold py-3 rounded-xl text-sm">Annulla</button>
+                                            <button onClick={saveRecipe} className="flex-1 bg-blue-500 text-white font-bold py-3 rounded-xl text-sm">Salva Ricetta</button>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <button onClick={() => setEditingRecipe({ id: 'r'+Date.now(), name: '', ingredients: [] })} className="w-full bg-black text-white font-bold py-4 rounded-[24px] shadow-sm mb-6 flex items-center justify-center gap-2">
+                                        ➕ Crea Nuova Ricetta
+                                    </button>
+                                )}
+
+                                <div className="bg-white rounded-[24px] p-5 shadow-sm border border-gray-100">
+                                    <h2 className="text-lg font-bold text-gray-800 mb-4 border-b pb-2">Ricette Salvate ({recipesDb.length})</h2>
+                                    <div className="space-y-3">
+                                        {recipesDb.length === 0 && <p className="text-sm text-gray-400">Nessuna ricetta salvata.</p>}
+                                        {recipesDb.map(r => {
+                                            const totKcal = r.ingredients.reduce((acc, i) => acc + Number(i.kcal), 0).toFixed(0);
+                                            const totP = r.ingredients.reduce((acc, i) => acc + Number(i.p), 0).toFixed(0);
+                                            const totC = r.ingredients.reduce((acc, i) => acc + Number(i.c), 0).toFixed(0);
+                                            const totF = r.ingredients.reduce((acc, i) => acc + Number(i.f), 0).toFixed(0);
+                                            return (
+                                                <div key={r.id} className="border border-gray-100 rounded-xl p-3 bg-gray-50">
+                                                    <div className="flex justify-between items-start mb-2">
+                                                        <div>
+                                                            <div className="font-bold text-gray-800">{r.name}</div>
+                                                            <div className="text-xs text-gray-500">{totKcal} kcal • P:{totP} C:{totC} F:{totF}</div>
+                                                        </div>
+                                                        {isEditingDb && (
+                                                            <div className="flex gap-2">
+                                                                <button onClick={() => setEditingRecipe(r)} className="text-blue-600 bg-blue-50 p-1.5 rounded-lg text-xs font-bold">Modifica</button>
+                                                                <button onClick={() => deleteRecipe(r.id)} className="text-red-500 bg-red-50 p-1.5 rounded-lg text-xs font-bold">Elimina</button>
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                    <div className="text-xs text-gray-400 leading-tight">
+                                                        {r.ingredients.map(i => `${i.amount}${i.unit} ${i.name}`).join(', ')}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                );
+            };
+
+            return (
+                <div className="h-screen w-full flex flex-col relative bg-[#f2f2f7]">
+                    <div 
+                        className="flex-1 overflow-y-auto overflow-x-hidden"
+                        onTouchStart={onTouchStart}
+                        onTouchMove={onTouchMove}
+                        onTouchEnd={onTouchEndHandler}
+                    >
+                        {activeTab === 'piano' && renderPianoView()}
+                        {activeTab === 'spesa' && renderSpesaView()}
+                        {activeTab === 'macro' && renderMacroView()}
+                        {activeTab === 'fisico' && renderFisicoView()}
+                        {activeTab === 'database' && renderDatabaseView()}
+                    </div>
+
+                    <nav className="fixed bottom-0 w-full bg-white/90 backdrop-blur-xl border-t border-gray-200 z-50" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+                        <div className="flex justify-around items-center h-[70px] max-w-md mx-auto px-2">
+                            <button onClick={() => setActiveTab('piano')} className="flex flex-col items-center justify-center w-full h-full">
+                                <IconPlan active={activeTab === 'piano'} />
+                                <span className={`text-[10px] mt-1 font-bold ${activeTab === 'piano' ? 'text-black' : 'text-gray-400'}`}>Piano</span>
+                            </button>
+                            <button onClick={() => setActiveTab('spesa')} className="flex flex-col items-center justify-center w-full h-full">
+                                <IconCart active={activeTab === 'spesa'} />
+                                <span className={`text-[10px] mt-1 font-bold ${activeTab === 'spesa' ? 'text-black' : 'text-gray-400'}`}>Spesa</span>
+                            </button>
+                            <button onClick={() => setActiveTab('macro')} className="flex flex-col items-center justify-center w-full h-full">
+                                <IconChart active={activeTab === 'macro'} />
+                                <span className={`text-[10px] mt-1 font-bold ${activeTab === 'macro' ? 'text-black' : 'text-gray-400'}`}>Macro</span>
+                            </button>
+                            <button onClick={() => setActiveTab('fisico')} className="flex flex-col items-center justify-center w-full h-full">
+                                <IconBody active={activeTab === 'fisico'} />
+                                <span className={`text-[10px] mt-1 font-bold ${activeTab === 'fisico' ? 'text-black' : 'text-gray-400'}`}>Fisico</span>
+                            </button>
+                            <button onClick={() => setActiveTab('database')} className="flex flex-col items-center justify-center w-full h-full">
+                                <IconDatabase active={activeTab === 'database'} />
+                                <span className={`text-[10px] mt-1 font-bold ${activeTab === 'database' ? 'text-black' : 'text-gray-400'}`}>Data</span>
+                            </button>
+                        </div>
+                    </nav>
+
+                    {uiModal && (
+                        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
+                            <div className="bg-white rounded-[24px] p-6 max-w-sm w-full shadow-xl text-center">
+                                <h3 className="font-bold text-lg mb-4 text-gray-800">{uiModal.message}</h3>
+                                {uiModal.isPrompt && (
+                                    <input 
+                                        type="text" 
+                                        value={modalInput} 
+                                        onChange={(e) => setModalInput(e.target.value)} 
+                                        className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-black text-sm mb-6 font-bold" 
+                                        autoFocus
+                                    />
+                                )}
+                                <div className="flex gap-2 mt-2">
+                                    {uiModal.onConfirm && (
+                                        <button onClick={() => setUiModal(null)} className="flex-1 bg-gray-100 text-gray-700 py-3 rounded-xl font-bold active:bg-gray-200">Annulla</button>
+                                    )}
+                                    <button onClick={() => {
+                                        if(uiModal.onConfirm) {
+                                            uiModal.isPrompt ? uiModal.onConfirm(modalInput) : uiModal.onConfirm();
+                                        }
+                                        setUiModal(null);
+                                    }} className="flex-1 bg-black text-white py-3 rounded-xl font-bold active:scale-95 transition-transform">
+                                        {uiModal.onConfirm ? 'Conferma' : 'OK'}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
